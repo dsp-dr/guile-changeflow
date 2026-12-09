@@ -4,6 +4,14 @@
 # Find all org files (excluding .git and .tmp directories)
 ORG_FILES := $(shell find . -name "*.org" -not -path "./.git/*" -not -path "./.tmp/*")
 
+# Guile 3: Debian/FreeBSD ship guile3, Homebrew ships guile
+GUILE ?= $(shell command -v guile3 2>/dev/null || command -v guile 2>/dev/null)
+
+# Local MCP server; always bound to localhost
+MCP_SERVER_PORT ?= 8427
+MCP_SERVER_HOST ?= 127.0.0.1
+MCP_LOCAL_URL := http://$(MCP_SERVER_HOST):$(MCP_SERVER_PORT)
+
 .PHONY: help status agenda agents monitor issues setup clean lint lint-org lint-scheme lint-vale lint-docs-style lint-org-editorial lint-spelling lint-style \
         ci-status ci-check ci-logs ci-runs ci-branch-sync ci-fix \
         a1 a2 a3 a4 a5 test-integration quick-status reports \
@@ -47,7 +55,8 @@ help:
 	@echo ""
 	@echo "Development:"
 	@echo "  dev-setup - Setup local development environment"
-	@echo "  mcp-server- Start local MCP server on port 8088"
+	@echo "  mcp-server- Start local MCP server on 127.0.0.1:8427 (node shim)"
+	@echo "  wrangler-dev- Run the Worker in workerd on 127.0.0.1:8427 (needs npm install)"
 	@echo "  mcp-stop  - Stop local MCP server"
 	@echo "  mcp-status- Check MCP server status"
 	@echo "  test-mcp  - Test MCP server functionality"
@@ -100,7 +109,7 @@ lint-scheme:
 		echo "Found Scheme files:"; \
 		find . -name "*.scm" -o -name "*.ss" -not -path "./.git/*" -not -path "./.tmp/*" | while read file; do \
 			echo "  Checking: $$file"; \
-			guile3 -L . -c "(use-modules (ice-9 format)) (load \"$$file\")" 2>&1 | grep -E "ERROR|WARNING" || echo "    ✓ Valid"; \
+			$(GUILE) -L . -c "(use-modules (ice-9 format)) (load \"$$file\")" 2>&1 | grep -E "ERROR|WARNING" || echo "    ✓ Valid"; \
 		done; \
 	fi
 	@echo "=== Scheme Lint Complete ==="
@@ -263,7 +272,7 @@ reports: status
 dev-setup:
 	@echo "=== Setting up development environment ==="
 	@echo "1. Checking dependencies..."
-	@command -v guile3 || echo "   Install Guile 3.0+: apt-get install guile-3.0 guile-3.0-dev"
+	@[ -n "$(GUILE)" ] && echo "$(GUILE)" || echo "   Install Guile 3.0+: apt-get install guile-3.0 guile-3.0-dev (or brew install guile)"
 	@command -v node || echo "   Install Node.js: https://nodejs.org/"
 	@command -v jq || echo "   Install jq: apt-get install jq"
 	@echo "2. Setting up directories..."
@@ -275,14 +284,15 @@ dev-setup:
 
 # MCP Server Management (using port 8427 - "8 24/7" watching everything!)
 mcp-server:
-	@echo "Starting local MCP server on port 8427..."
-	@if curl -s http://localhost:8427/ >/dev/null 2>&1; then \
-		echo "⚠️  Port 8427 already in use"; \
+	@echo "Starting local MCP server on $(MCP_LOCAL_URL)..."
+	@mkdir -p logs
+	@if curl -s $(MCP_LOCAL_URL)/health >/dev/null 2>&1; then \
+		echo "⚠️  Port $(MCP_SERVER_PORT) already in use"; \
 	else \
-		nohup node scripts/mcp-local-server.js 8427 > logs/mcp-server.log 2>&1 & \
+		MCP_PORT=$(MCP_SERVER_PORT) MCP_HOST=$(MCP_SERVER_HOST) nohup node scripts/mcp-local-server.js > logs/mcp-server.log 2>&1 & \
 		echo "📡 MCP server starting (PID: $$!)"; \
 		sleep 2; \
-		curl -s http://localhost:8427/ | jq . || echo "Server startup may need more time"; \
+		curl -s $(MCP_LOCAL_URL)/health | jq . || echo "Server startup may need more time"; \
 	fi
 
 mcp-stop:
@@ -292,50 +302,51 @@ mcp-stop:
 
 mcp-status:
 	@echo "=== MCP Server Status ==="
-	@if curl -s http://localhost:8427/ >/dev/null 2>&1; then \
-		echo "✅ MCP server running on port 8427"; \
-		curl -s http://localhost:8427/ | jq '.status, .version' 2>/dev/null || echo "Response received"; \
+	@if curl -s $(MCP_LOCAL_URL)/health >/dev/null 2>&1; then \
+		echo "✅ MCP server running on $(MCP_LOCAL_URL)"; \
+		curl -s $(MCP_LOCAL_URL)/health | jq -r '.status, .version'; \
 	else \
-		echo "❌ MCP server not responding on port 8427"; \
+		echo "❌ MCP server not responding on $(MCP_LOCAL_URL)"; \
 	fi
 
-# MCP Testing
+# MCP Testing (needs `gmake mcp-server` first; fails on a broken endpoint)
 test-mcp:
-	@echo "=== Testing MCP Server ==="
+	@echo "=== Testing MCP Server at $(MCP_LOCAL_URL) ==="
 	@echo "1. Health check..."
-	@curl -s http://localhost:8427/ | jq . || echo "❌ Health check failed"
-	@echo ""
+	@curl -sf $(MCP_LOCAL_URL)/health | jq -e '.status == "healthy"' >/dev/null \
+		&& echo "✅ /health" || (echo "❌ /health failed (is gmake mcp-server running?)" && exit 1)
 	@echo "2. Tools list..."
-	@curl -s -X POST http://localhost:8427/ \
+	@curl -sf -X POST $(MCP_LOCAL_URL)/mcp \
 		-H "Content-Type: application/json" \
 		-d '{"jsonrpc":"2.0","method":"tools/list","id":1}' \
-		| jq '.result.tools | length' 2>/dev/null \
-		&& echo "✅ Tools endpoint working" \
-		|| echo "❌ Tools endpoint failed"
-	@echo ""
-	@echo "3. Running comprehensive test suite..."
-	@node test/mcp-comprehensive-test.js 2>/dev/null || echo "❌ Test suite failed (check dependencies)"
+		| jq -e '.result.tools | length > 0' >/dev/null \
+		&& echo "✅ tools/list" || (echo "❌ tools/list failed" && exit 1)
+	@echo "3. Endpoint status codes..."
+	@MCP_LOCAL_URL=$(MCP_LOCAL_URL) sh scripts/check-local-endpoints.sh
+	@echo "4. Running comprehensive test suite..."
+	@node test/mcp-comprehensive-test.js
 
 # Guile Testing
 test-guile:
 	@echo "=== Testing Guile Environment ==="
 	@echo "1. Guile version..."
-	@guile3 --version | head -1
+	@$(GUILE) --version | head -1
 	@echo ""
 	@echo "2. Module loading test..."
 	@export GUILE_LOAD_PATH="$$PWD/src:$$GUILE_LOAD_PATH" && \
-		guile3 -c "(use-modules (ice-9 format)) (display \"Guile modules: OK\\n\")" || \
+		$(GUILE) -c "(use-modules (ice-9 format)) (display \"Guile modules: OK\\n\")" || \
 		echo "❌ Guile module loading failed"
 	@echo ""
 	@echo "3. Running module test suite..."
 	@export GUILE_LOAD_PATH="$$PWD/src:$$GUILE_LOAD_PATH" && \
-		guile3 -s test/module-test-simple.scm || \
+		$(GUILE) -s test/module-test-simple.scm || \
 		echo "❌ Module test suite failed"
 
 # Environment check target for .envrc
 check-env:
 	@echo "Checking environment..."
-	@command -v guile3 > /dev/null && echo "✅ Guile 3 installed" || (echo "❌ Guile 3 missing" && exit 1)
+	@[ -n "$(GUILE)" ] && $(GUILE) -c '(exit (= 3 (string->number (major-version))))' && echo "✅ Guile 3 installed ($(GUILE))" || (echo "❌ Guile 3 missing (tried guile3, guile)" && exit 1)
+	@$(GUILE) -c '(use-modules (sqlite3))' 2>/dev/null && echo "✅ guile-sqlite3 installed" || echo "⚠️  guile-sqlite3 missing: (models change-request) and (mcp server) will not load"
 	@command -v node > /dev/null && echo "✅ Node.js installed" || (echo "❌ Node.js missing" && exit 1)
 	@command -v npm > /dev/null && echo "✅ npm installed" || (echo "❌ npm missing" && exit 1)
 	@[ -d src ] && echo "✅ src/ directory exists" || (echo "❌ src/ missing" && exit 1)
@@ -345,7 +356,7 @@ check-env:
 # Background MCP server for .envrc
 mcp-server-background:
 	@mkdir -p logs
-	@nohup node scripts/mcp-local-server.js $(MCP_SERVER_PORT) > logs/mcp-server.log 2>&1 &
+	@MCP_PORT=$(MCP_SERVER_PORT) MCP_HOST=$(MCP_SERVER_HOST) nohup node scripts/mcp-local-server.js > logs/mcp-server.log 2>&1 &
 	@echo "MCP server started in background (PID: $$\!)"
 
 # Main test target
@@ -361,6 +372,10 @@ deploy: build
 	@echo "=== Deploying to Cloudflare Workers ==="
 	@${MAKE} -C infra/cloudflare deploy
 	@echo "✅ Deployment complete"
+
+# Run the Worker in real workerd via wrangler, loopback only (needs npm install)
+wrangler-dev:
+	@$(MAKE) -C infra/cloudflare dev DEV_HOST=$(MCP_SERVER_HOST) DEV_PORT=$(MCP_SERVER_PORT)
 
 deploy-staging: build
 	@echo "=== Deploying to Cloudflare Workers (Staging) ==="
@@ -416,32 +431,32 @@ data/demo-change-requests.json:
 	@echo "🎯 Generating reproducible demo datasets..."
 	@mkdir -p data
 	@export GUILE_LOAD_PATH="$$PWD/src:$$GUILE_LOAD_PATH" && \
-		guile3 -c "(use-modules (simulator data-export)) (generate-demo-dataset)"
+		$(GUILE) -c "(use-modules (simulator data-export)) (generate-demo-dataset)"
 	@echo "✅ Demo datasets created in data/ directory"
 
 # Demo runners with pre-generated data
 demo-quick: data/demo-quick.json
 	@echo "🚀 Running 5-PR quick demo..."
 	@export GUILE_LOAD_PATH="$$PWD/src:$$GUILE_LOAD_PATH" && \
-		guile3 -c "(use-modules (simulator data-export) (simulator deployment-pipeline)) \
+		$(GUILE) -c "(use-modules (simulator data-export) (simulator deployment-pipeline)) \
 		          (run-demo-with-data \"data/demo-quick.json\" 5)"
 
 demo-frontend: data/demo-frontend-only.json
 	@echo "🎨 Running frontend-focused demo..."
 	@export GUILE_LOAD_PATH="$$PWD/src:$$GUILE_LOAD_PATH" && \
-		guile3 -c "(use-modules (simulator data-export) (simulator deployment-pipeline)) \
+		$(GUILE) -c "(use-modules (simulator data-export) (simulator deployment-pipeline)) \
 		          (run-demo-with-data \"data/demo-frontend-only.json\" 10)"
 
 demo-backend: data/demo-backend-focus.json
 	@echo "⚙️  Running backend-focused demo..."
 	@export GUILE_LOAD_PATH="$$PWD/src:$$GUILE_LOAD_PATH" && \
-		guile3 -c "(use-modules (simulator data-export) (simulator deployment-pipeline)) \
+		$(GUILE) -c "(use-modules (simulator data-export) (simulator deployment-pipeline)) \
 		          (run-demo-with-data \"data/demo-backend-focus.json\" 15)"
 
 demo-infra: data/demo-infrastructure.json
 	@echo "🏗️  Running infrastructure-focused demo..."
 	@export GUILE_LOAD_PATH="$$PWD/src:$$GUILE_LOAD_PATH" && \
-		guile3 -c "(use-modules (simulator data-export) (simulator deployment-pipeline)) \
+		$(GUILE) -c "(use-modules (simulator data-export) (simulator deployment-pipeline)) \
 		          (run-demo-with-data \"data/demo-infrastructure.json\" 8)"
 
 # Clean demo data

@@ -17,16 +17,10 @@ const TEST_CONFIG = {
   testTimeout: 5000
 };
 
-// Mock Cloudflare Worker globals for local testing
-global.Response = class MockResponse {
-  constructor(body, options = {}) {
-    this.body = body;
-    this.status = options.status || 200;
-    this.headers = options.headers || {};
-  }
-  async json() { return JSON.parse(this.body); }
-  async text() { return this.body; }
-};
+// The worker is called in-process with Node's native Request/Response;
+// the origin is nominal and no network request is made.
+const WORKER_ORIGIN = 'http://127.0.0.1:8427';
+const workerContext = { waitUntil: () => {}, passThroughOnException: () => {} };
 
 class MCPTestSuite {
   constructor() {
@@ -64,20 +58,16 @@ class MCPTestSuite {
   }
 
   async makeRequest(method, params = {}, id = 1) {
-    const request = {
+    const request = new Request(`${WORKER_ORIGIN}/mcp`, {
       method: 'POST',
-      json: async () => ({
-        jsonrpc: '2.0',
-        method,
-        params,
-        id
-      })
-    };
-    return await this.worker.fetch(request, {}, {});
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', method, params, id })
+    });
+    return await this.worker.fetch(request, {}, workerContext);
   }
 
   async testHealthCheck() {
-    const response = await this.worker.fetch({ method: 'GET' }, {}, {});
+    const response = await this.worker.fetch(new Request(`${WORKER_ORIGIN}/health`), {}, workerContext);
     const result = await response.json();
 
     if (!result.status || result.status !== 'healthy') {

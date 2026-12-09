@@ -8,30 +8,31 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const { Readable } = require('stream');
 
-// Configuration
-const PORT = process.env.MCP_PORT || 8080;
+// Configuration. Port: MCP_PORT, then argv[2], then 8427.
+// Host defaults to loopback; set MCP_HOST to listen wider on purpose.
+const PORT = Number(process.env.MCP_PORT || process.argv[2] || 8427);
+const HOST = process.env.MCP_HOST || '127.0.0.1';
+const BASE_URL = `http://${HOST.includes(':') ? `[${HOST}]` : HOST}:${PORT}`;
 const WORKER_PATH = path.join(__dirname, '../infra/cloudflare/worker.js');
 
-// Mock CloudFlare Worker globals
-global.Response = class LocalResponse {
-  constructor(body, options = {}) {
-    this.body = body;
-    this.status = options.status || 200;
-    this.headers = options.headers || {};
-    this._json = null;
-  }
+// The worker runs against Node's native fetch API (Request, Response,
+// Headers), which matches the Workers runtime closely enough for routing,
+// redirects, HTML and binary bodies, and streamed SSE responses.
 
-  async json() {
-    if (!this._json) {
-      this._json = JSON.parse(this.body);
-    }
-    return this._json;
-  }
+// Worker bindings forwarded from the process environment (e.g. from .env).
+// Only the names worker.js reads; nothing else leaks into the worker.
+const WORKER_BINDING_NAMES = ['ENVIRONMENT', 'GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET'];
+const workerEnv = Object.fromEntries(
+  WORKER_BINDING_NAMES
+    .filter(bindingName => process.env[bindingName])
+    .map(bindingName => [bindingName, process.env[bindingName]])
+);
 
-  async text() {
-    return this.body;
-  }
+const workerContext = {
+  waitUntil: () => {},
+  passThroughOnException: () => {}
 };
 
 class MCPLocalServer {
@@ -64,53 +65,52 @@ class MCPLocalServer {
     const startTime = Date.now();
 
     try {
-      // Enable CORS for all requests
-      res.setHeader('Access-Control-Allow-Origin', '*');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-
-      // Handle preflight requests
-      if (req.method === 'OPTIONS') {
-        res.statusCode = 200;
-        res.end();
-        return;
-      }
-
       // Log request
       const timestamp = new Date().toISOString();
       console.log(`📨 ${timestamp} ${req.method} ${req.url}`);
 
       // Collect request body
-      let body = '';
-      req.on('data', chunk => body += chunk);
+      const bodyChunks = [];
+      req.on('data', chunk => bodyChunks.push(chunk));
 
       req.on('end', async () => {
         try {
-          // Create mock request object for worker
-          const mockRequest = {
-            method: req.method,
-            url: req.url,
-            headers: req.headers,
-            json: async () => {
-              try {
-                return body ? JSON.parse(body) : {};
-              } catch (e) {
-                throw new Error('Invalid JSON');
-              }
+          // Build a real Request with an absolute URL, as the Workers runtime does
+          const requestHeaders = new Headers();
+          for (const [headerName, headerValue] of Object.entries(req.headers)) {
+            if (Array.isArray(headerValue)) {
+              headerValue.forEach(value => requestHeaders.append(headerName, value));
+            } else if (headerValue !== undefined) {
+              requestHeaders.set(headerName, headerValue);
             }
-          };
+          }
+          const hasBody = !['GET', 'HEAD'].includes(req.method) && bodyChunks.length > 0;
+          const workerRequest = new Request(new URL(req.url, BASE_URL), {
+            method: req.method,
+            headers: requestHeaders,
+            body: hasBody ? Buffer.concat(bodyChunks) : undefined,
+            redirect: 'manual'
+          });
 
-          // Call worker
-          const workerResponse = await this.worker.fetch(mockRequest, {}, {});
-          const responseData = await workerResponse.json();
+          // Call worker; CORS and preflight are the worker's job, as in production
+          const workerResponse = await this.worker.fetch(workerRequest, workerEnv, workerContext);
 
-          // Send response
+          res.statusCode = workerResponse.status;
+          workerResponse.headers.forEach((headerValue, headerName) => {
+            if (headerName !== 'set-cookie') res.setHeader(headerName, headerValue);
+          });
+          const setCookies = workerResponse.headers.getSetCookie();
+          if (setCookies.length > 0) res.setHeader('set-cookie', setCookies);
+
           const duration = Date.now() - startTime;
-          console.log(`✅ Response sent (${duration}ms)`);
+          console.log(`✅ ${workerResponse.status} (${duration}ms)`);
 
-          res.setHeader('Content-Type', 'application/json');
-          res.statusCode = workerResponse.status || 200;
-          res.end(JSON.stringify(responseData, null, 2));
+          // Stream the body through, so SSE responses are not buffered
+          if (workerResponse.body) {
+            Readable.fromWeb(workerResponse.body).pipe(res);
+          } else {
+            res.end();
+          }
 
         } catch (error) {
           this.stats.errors++;
@@ -142,18 +142,15 @@ class MCPLocalServer {
     this.server = http.createServer((req, res) => this.handleRequest(req, res));
 
     return new Promise((resolve, reject) => {
-      this.server.listen(PORT, (error) => {
-        if (error) {
-          reject(error);
-        } else {
-          console.log(`🚀 MCP Server running on http://localhost:${PORT}`);
-          console.log(`📋 Ready for Claude Code integration`);
-          console.log(`🔧 Test endpoints:`);
-          console.log(`   Health: curl http://localhost:${PORT}/`);
-          console.log(`   Tools:  curl -X POST http://localhost:${PORT}/ -d '{"jsonrpc":"2.0","method":"tools/list","id":1}'`);
-          console.log('');
-          resolve();
-        }
+      this.server.once('error', reject);
+      this.server.listen(PORT, HOST, () => {
+        console.log(`🚀 MCP Server running on ${BASE_URL}`);
+        console.log(`📋 Ready for Claude Code integration`);
+        console.log(`🔧 Test endpoints:`);
+        console.log(`   Health: curl ${BASE_URL}/health`);
+        console.log(`   Tools:  curl -X POST ${BASE_URL}/mcp -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","method":"tools/list","id":1}'`);
+        console.log('');
+        resolve();
       });
     });
   }
