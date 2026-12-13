@@ -14,6 +14,10 @@ account_id = "" # Will be filled in during deployment
 ENVIRONMENT = "production"
 LOG_LEVEL = "info"
 GITHUB_CLIENT_ID = "Ov23lir2JJgJffb51RPs"
+# GitHub logins allowed to sign in to the MCP connector (comma-separated).
+# Empty means nobody. TOKEN_SIGNING_KEY and GITHUB_CLIENT_SECRET are secrets:
+#   wrangler secret put TOKEN_SIGNING_KEY --env production
+ALLOWED_GITHUB_LOGINS = "jwalsh"
 
 # Workers Logs configuration
 [observability]
@@ -38,13 +42,13 @@ enabled = true
 # Staging settings (use with: wrangler deploy --env staging)
 [env.staging]
 name = "guile-changeflow-staging"
-vars = { ENVIRONMENT = "staging", LOG_LEVEL = "debug", GITHUB_CLIENT_ID = "Ov23lir2JJgJffb51RPs" }
+vars = { ENVIRONMENT = "staging", LOG_LEVEL = "debug", GITHUB_CLIENT_ID = "Ov23lir2JJgJffb51RPs", ALLOWED_GITHUB_LOGINS = "jwalsh" }
 # Staging uses workers.dev subdomain by default
 # routes = ["staging-mcp.changeflow.us/*"] # Optional: custom domain for staging
 
 # Production settings (use with: wrangler deploy --env production)
 [env.production]
 name = "guile-changeflow-prod"
-vars = { ENVIRONMENT = "production", LOG_LEVEL = "info", GITHUB_CLIENT_ID = "Ov23lir2JJgJffb51RPs" }
+vars = { ENVIRONMENT = "production", LOG_LEVEL = "info", GITHUB_CLIENT_ID = "Ov23lir2JJgJffb51RPs", ALLOWED_GITHUB_LOGINS = "jwalsh" }
 # Production uses custom domain configured in Cloudflare dashboard
 # routes = ["mcp.changeflow.us/*"]

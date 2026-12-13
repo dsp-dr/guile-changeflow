@@ -90,8 +90,8 @@ echo "=== Route Tests ==="
 test_endpoint "GET" "/" "html" "Landing page"
 test_endpoint "GET" "/health" "json" "Health check"
 test_endpoint "GET" "/mcp" "json" "MCP info"
-test_endpoint "POST" "/mcp" "json" "MCP protocol"
-test_endpoint "GET" "/authorize" "redirect" "OAuth start (should redirect)"
+test_endpoint "GET" "/authorize" "html" "OAuth endpoint info page"
+test_endpoint "GET" "/.well-known/oauth-protected-resource/mcp" "json" "Protected resource metadata"
 
 echo ""
 echo "=== Response Content Tests ==="
@@ -118,19 +118,50 @@ else
     ((FAIL_COUNT++))
 fi
 
-# Test MCP tools list
-echo -n "MCP tools list validation... "
-tools_response=$(curl -s -X POST "$BASE_URL/mcp" \
+# /mcp must refuse unauthenticated JSON-RPC and point at its OAuth metadata
+echo -n "MCP rejects calls without a token... "
+unauth_headers=$(curl -s -D - -o /dev/null -X POST "$BASE_URL/mcp" \
     -H "Content-Type: application/json" \
     -d '{"jsonrpc":"2.0","method":"tools/list","id":1}')
-
-tool_count=$(echo "$tools_response" | jq '.result.tools | length' 2>/dev/null)
-if [ "$tool_count" -eq 8 ]; then
-    echo -e "${GREEN}✓${NC} Found all 8 ITIL tools"
+if echo "$unauth_headers" | head -1 | grep -q " 401" && \
+   echo "$unauth_headers" | grep -qi '^www-authenticate: Bearer resource_metadata='; then
+    echo -e "${GREEN}✓${NC} 401 with resource_metadata"
     ((PASS_COUNT++))
 else
-    echo -e "${RED}✗${NC} Expected 8 tools, found $tool_count"
+    echo -e "${RED}✗${NC} Expected 401 with WWW-Authenticate resource_metadata"
     ((FAIL_COUNT++))
+fi
+
+# Dynamic client registration must work, or claude.ai cannot connect
+echo -n "OAuth client registration... "
+register_status=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE_URL/register" \
+    -H "Content-Type: application/json" \
+    -d '{"client_name":"integration-test","redirect_uris":["https://claude.ai/api/mcp/auth_callback"]}')
+if [ "$register_status" = "201" ]; then
+    echo -e "${GREEN}✓${NC} 201"
+    ((PASS_COUNT++))
+else
+    echo -e "${RED}✗${NC} Expected 201, got $register_status (is TOKEN_SIGNING_KEY set?)"
+    ((FAIL_COUNT++))
+fi
+
+# Authenticated tools list, only when a token is supplied
+if [ -n "${MCP_ACCESS_TOKEN:-}" ]; then
+    echo -n "MCP tools list validation (authenticated)... "
+    tools_response=$(curl -s -X POST "$BASE_URL/mcp" \
+        -H "Content-Type: application/json" \
+        -H "Authorization: Bearer $MCP_ACCESS_TOKEN" \
+        -d '{"jsonrpc":"2.0","method":"tools/list","id":1}')
+    tool_count=$(echo "$tools_response" | jq '.result.tools | length' 2>/dev/null)
+    if [ "$tool_count" = "8" ]; then
+        echo -e "${GREEN}✓${NC} Found all 8 ITIL tools"
+        ((PASS_COUNT++))
+    else
+        echo -e "${RED}✗${NC} Expected 8 tools, found $tool_count"
+        ((FAIL_COUNT++))
+    fi
+else
+    echo "MCP tools list validation... skipped (set MCP_ACCESS_TOKEN to run)"
 fi
 
 echo ""

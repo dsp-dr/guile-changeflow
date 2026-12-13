@@ -22,6 +22,17 @@ const TEST_CONFIG = {
 const WORKER_ORIGIN = 'http://127.0.0.1:8427';
 const workerContext = { waitUntil: () => {}, passThroughOnException: () => {} };
 
+// /mcp requires a Bearer token: sign one for an allowlisted test user
+// (token format is checked in test/auth-test.js).
+const nodeCrypto = require('crypto');
+const TEST_SIGNING_KEY = 'comprehensive-test-signing-key-0123456789';
+const workerEnv = { TOKEN_SIGNING_KEY: TEST_SIGNING_KEY, ALLOWED_GITHUB_LOGINS: 'tester' };
+const tokenBody = Buffer.from(JSON.stringify({
+  typ: 'access', sub: '1', login: 'tester', cid: 'test', aud: `${WORKER_ORIGIN}/mcp`,
+  scope: 'mcp', exp: Math.floor(Date.now() / 1000) + 3600
+})).toString('base64url');
+const TEST_ACCESS_TOKEN = `${tokenBody}.${nodeCrypto.createHmac('sha256', TEST_SIGNING_KEY).update(tokenBody).digest('base64url')}`;
+
 class MCPTestSuite {
   constructor() {
     this.results = { passed: 0, failed: 0, skipped: 0, tests: [] };
@@ -60,10 +71,10 @@ class MCPTestSuite {
   async makeRequest(method, params = {}, id = 1) {
     const request = new Request(`${WORKER_ORIGIN}/mcp`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${TEST_ACCESS_TOKEN}` },
       body: JSON.stringify({ jsonrpc: '2.0', method, params, id })
     });
-    return await this.worker.fetch(request, {}, workerContext);
+    return await this.worker.fetch(request, workerEnv, workerContext);
   }
 
   async testHealthCheck() {

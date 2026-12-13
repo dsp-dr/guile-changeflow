@@ -1,6 +1,6 @@
 {
   "name": "@guile-changeflow/mcp-server",
-  "version": "1.4.4",
+  "version": "1.7.0",
   "description": "ITIL-compliant MCP server for change management with chaos engineering",
   "main": "infra/cloudflare/worker.js",
   "bin": {

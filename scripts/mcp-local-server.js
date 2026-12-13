@@ -23,12 +23,20 @@ const WORKER_PATH = path.join(__dirname, '../infra/cloudflare/worker.js');
 
 // Worker bindings forwarded from the process environment (e.g. from .env).
 // Only the names worker.js reads; nothing else leaks into the worker.
-const WORKER_BINDING_NAMES = ['ENVIRONMENT', 'GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET'];
+const WORKER_BINDING_NAMES = [
+  'ENVIRONMENT', 'GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET', 'TOKEN_SIGNING_KEY', 'ALLOWED_GITHUB_LOGINS'
+];
 const workerEnv = Object.fromEntries(
   WORKER_BINDING_NAMES
     .filter(bindingName => process.env[bindingName])
     .map(bindingName => [bindingName, process.env[bindingName]])
 );
+// Local runs without a configured key get a throwaway one, so OAuth
+// registration works; tokens it signs die with the process.
+if (!workerEnv.TOKEN_SIGNING_KEY) {
+  workerEnv.TOKEN_SIGNING_KEY = require('crypto').randomBytes(32).toString('hex');
+  console.log('🔑 TOKEN_SIGNING_KEY not set: using an ephemeral key for this run');
+}
 
 const workerContext = {
   waitUntil: () => {},
