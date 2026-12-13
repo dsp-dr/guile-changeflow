@@ -324,7 +324,8 @@ app.get('/version', (req, res) => {
 });
 
 // WebSocket support for stdio transport
-const server = app.listen(config.port, () => {
+// Loopback unless MCP_HOST says otherwise
+const server = app.listen(config.port, process.env.MCP_HOST || '127.0.0.1', () => {
   console.log(`
 ╔══════════════════════════════════════════════════╗
 ║     Guile ChangeFlow MCP Server v${config.version}        ║

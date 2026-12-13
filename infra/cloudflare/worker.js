@@ -425,7 +425,9 @@ function consentPage(registeredClient, redirectUri, consentToken, consentNonce) 
   const headers = new Headers({
     'Content-Type': 'text/html; charset=UTF-8',
     'Cache-Control': 'no-store',
-    'Content-Security-Policy': "frame-ancestors 'none'; form-action 'self'",
+    // No form-action: browsers apply it to the redirect after submit, which
+    // goes to GitHub (approve) or the client (deny), and would block both.
+    'Content-Security-Policy': "frame-ancestors 'none'",
     'X-Frame-Options': 'DENY'
   });
   headers.append('Set-Cookie', nonceCookie(CONSENT_NONCE_COOKIE, '/authorize', consentNonce, LOGIN_STATE_TTL_SECONDS));
@@ -1002,8 +1004,9 @@ export default {
         });
 
       case '/v1/sse':
-        // Legacy SSE-style endpoint, kept for old clients; use /mcp instead.
-        // Same Bearer token check as /mcp.
+        // Legacy endpoint, kept gated so old URLs get 401 rather than 404. It
+        // never spoke MCP over SSE correctly, and OAuth tokens are issued for
+        // /mcp only: connectors saved with /v1/sse must be re-added as /mcp.
         const sseAuthentication = await authenticateRequest(request, env, url, corsHeaders);
         if (sseAuthentication.response) return sseAuthentication.response;
 

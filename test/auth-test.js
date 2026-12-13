@@ -430,6 +430,8 @@ test('authorize shows consent first: no redirect to GitHub and no code from GET 
   assert.match(html, /claude\.ai/, 'names where the code will go');
   assert.match(consentResponse.headers.get('content-security-policy'), /frame-ancestors 'none'/);
   assert.equal(consentResponse.headers.get('x-frame-options'), 'DENY');
+  // form-action would also block the post-submit redirect to GitHub or the client
+  assert.doesNotMatch(consentResponse.headers.get('content-security-policy'), /form-action/);
 });
 
 test('a cross-site approval (consent token without its cookie) is refused', async () => {
