@@ -27,7 +27,7 @@
                                      (chaos_rate . ((type . "number")
                                                     (description . "Percentage of chaos changes (0-1)")
                                                     (default . 0.15)))))
-                      (required . ())))
+                      (required . ()))))
     
     ((name . "run_chaos_scenario")
      (description . "Execute specific chaos engineering scenario")
@@ -65,7 +65,7 @@
      (description . "Retrieve metrics from simulation runs")
      (input_schema . ((type . "object")
                       (properties . ())
-                      (required . ())))))))
+                      (required . ()))))))
 
 ;; Handle simulator tool calls
 (define (handle-simulator-tool-call tool-name args)
