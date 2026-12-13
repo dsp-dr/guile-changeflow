@@ -247,7 +247,7 @@
 
           (let ((sql (format #f "UPDATE change_requests SET ~a WHERE id = ?"
                              (string-join (reverse set-clauses) ", "))))
-            (apply execute-update conn sql (append (reverse values) (list id)))))))))
+            (apply execute-update conn sql (append (reverse values) (list id))))))))))
 
 (define (delete-change-request! id)
   "Delete a change request (soft delete by setting status)"
@@ -256,7 +256,7 @@
      (execute-update conn
       "UPDATE change_requests SET status = 'cancelled' WHERE id = ?" id))))
 
-(define (list-change-requests #:key (status #f) (limit 100) (offset 0))
+(define* (list-change-requests #:key (status #f) (limit 100) (offset 0))
   "List change requests with optional filtering"
   (with-db-connection
    (lambda (conn)
@@ -341,4 +341,4 @@
                (list-ref row 24) ; tags
                (list-ref row 25) ; metadata
                ))
-            results))))))
+            results)))))

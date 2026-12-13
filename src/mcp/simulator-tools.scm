@@ -65,7 +65,7 @@
      (description . "Retrieve metrics from simulation runs")
      (input_schema . ((type . "object")
                       (properties . ())
-                      (required . ()))))))
+                      (required . ())))))))
 
 ;; Handle simulator tool calls
 (define (handle-simulator-tool-call tool-name args)
@@ -137,7 +137,7 @@
                     (success_rate . ,(/ success-count total-changes))
                     (message . ,(format #f "Simulation complete: ~a% success rate"
                                         (inexact->exact
-                                         (round (* 100 (/ success-count total-changes))))))))))))))
+                                         (round (* 100 (/ success-count total-changes))))))))))))
 
 (define (run-chaos-scenario-tool args)
   (let ((scenario (assoc-ref args 'scenario)))
