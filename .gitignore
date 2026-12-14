@@ -103,7 +103,7 @@ coverage.xml
 
 # Dependencies and packages
 /lib/vendor/
-/node_modules/
+node_modules/
 /vendor/
 
 # Configuration
@@ -183,3 +183,6 @@ docs/demos/gifs/*.gif
 /*.scm
 !README.org
 !Makefile
+# wrangler dev secrets (TOKEN_SIGNING_KEY, GITHUB_CLIENT_SECRET)
+.dev.vars
+.wrangler/

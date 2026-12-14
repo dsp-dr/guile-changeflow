@@ -17,16 +17,21 @@ const TEST_CONFIG = {
   testTimeout: 5000
 };
 
-// Mock Cloudflare Worker globals for local testing
-global.Response = class MockResponse {
-  constructor(body, options = {}) {
-    this.body = body;
-    this.status = options.status || 200;
-    this.headers = options.headers || {};
-  }
-  async json() { return JSON.parse(this.body); }
-  async text() { return this.body; }
-};
+// The worker is called in-process with Node's native Request/Response;
+// the origin is nominal and no network request is made.
+const WORKER_ORIGIN = 'http://127.0.0.1:8427';
+const workerContext = { waitUntil: () => {}, passThroughOnException: () => {} };
+
+// /mcp requires a Bearer token: sign one for an allowlisted test user
+// (token format is checked in test/auth-test.js).
+const nodeCrypto = require('crypto');
+const TEST_SIGNING_KEY = 'comprehensive-test-signing-key-0123456789';
+const workerEnv = { TOKEN_SIGNING_KEY: TEST_SIGNING_KEY, ALLOWED_GITHUB_LOGINS: 'tester' };
+const tokenBody = Buffer.from(JSON.stringify({
+  typ: 'access', sub: '1', login: 'tester', cid: 'test', aud: `${WORKER_ORIGIN}/mcp`,
+  scope: 'mcp', exp: Math.floor(Date.now() / 1000) + 3600
+})).toString('base64url');
+const TEST_ACCESS_TOKEN = `${tokenBody}.${nodeCrypto.createHmac('sha256', TEST_SIGNING_KEY).update(tokenBody).digest('base64url')}`;
 
 class MCPTestSuite {
   constructor() {
@@ -64,20 +69,16 @@ class MCPTestSuite {
   }
 
   async makeRequest(method, params = {}, id = 1) {
-    const request = {
+    const request = new Request(`${WORKER_ORIGIN}/mcp`, {
       method: 'POST',
-      json: async () => ({
-        jsonrpc: '2.0',
-        method,
-        params,
-        id
-      })
-    };
-    return await this.worker.fetch(request, {}, {});
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${TEST_ACCESS_TOKEN}` },
+      body: JSON.stringify({ jsonrpc: '2.0', method, params, id })
+    });
+    return await this.worker.fetch(request, workerEnv, workerContext);
   }
 
   async testHealthCheck() {
-    const response = await this.worker.fetch({ method: 'GET' }, {}, {});
+    const response = await this.worker.fetch(new Request(`${WORKER_ORIGIN}/health`), {}, workerContext);
     const result = await response.json();
 
     if (!result.status || result.status !== 'healthy') {

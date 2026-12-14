@@ -8,6 +8,9 @@
  *   npx @guile-changeflow/mcp-server
  *   npx @guile-changeflow/mcp-server --local
  *   npx @guile-changeflow/mcp-server --remote https://mcp.changeflow.us
+ *
+ * Remote mode needs an OAuth access token for the server in MCP_ACCESS_TOKEN;
+ * /mcp rejects unauthenticated calls.
  */
 
 const express = require('express');
@@ -185,9 +188,13 @@ const handleToolCall = async (params) => {
   // In remote mode, forward to actual server
   if (config.mode === 'remote') {
     try {
+      const requestHeaders = { 'Content-Type': 'application/json' };
+      if (process.env.MCP_ACCESS_TOKEN) {
+        requestHeaders.Authorization = `Bearer ${process.env.MCP_ACCESS_TOKEN}`;
+      }
       const response = await fetch(`${config.remoteUrl}/mcp`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: requestHeaders,
         body: JSON.stringify({
           jsonrpc: '2.0',
           method: 'tools/call',
@@ -196,8 +203,17 @@ const handleToolCall = async (params) => {
         })
       });
 
+      if (response.status === 401) {
+        throw new Error('Remote server requires auth: set MCP_ACCESS_TOKEN to an OAuth access token');
+      }
+      if (!response.ok) {
+        throw new Error(`Remote server returned HTTP ${response.status}`);
+      }
       const result = await response.json();
-      return result.result || result;
+      if (result.error) {
+        throw new Error(`Remote error ${result.error.code}: ${result.error.message}`);
+      }
+      return result.result;
     } catch (error) {
       logger.error('Remote call failed:', error);
       throw error;
@@ -308,7 +324,8 @@ app.get('/version', (req, res) => {
 });
 
 // WebSocket support for stdio transport
-const server = app.listen(config.port, () => {
+// Loopback unless MCP_HOST says otherwise
+const server = app.listen(config.port, process.env.MCP_HOST || '127.0.0.1', () => {
   console.log(`
 ╔══════════════════════════════════════════════════╗
 ║     Guile ChangeFlow MCP Server v${config.version}        ║

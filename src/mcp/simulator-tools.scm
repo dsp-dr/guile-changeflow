@@ -27,7 +27,7 @@
                                      (chaos_rate . ((type . "number")
                                                     (description . "Percentage of chaos changes (0-1)")
                                                     (default . 0.15)))))
-                      (required . ())))
+                      (required . ()))))
     
     ((name . "run_chaos_scenario")
      (description . "Execute specific chaos engineering scenario")
@@ -137,7 +137,7 @@
                     (success_rate . ,(/ success-count total-changes))
                     (message . ,(format #f "Simulation complete: ~a% success rate"
                                         (inexact->exact
-                                         (round (* 100 (/ success-count total-changes))))))))))))))
+                                         (round (* 100 (/ success-count total-changes))))))))))))
 
 (define (run-chaos-scenario-tool args)
   (let ((scenario (assoc-ref args 'scenario)))

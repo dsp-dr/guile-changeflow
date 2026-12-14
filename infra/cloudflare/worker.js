@@ -64,13 +64,13 @@ a:hover{text-decoration:underline}
 
   <div class="cta">
     <p><strong>Connect with Claude.ai:</strong></p>
-    <p><code style="background:rgba(0,0,0,0.3);padding:0.25rem 0.5rem;border-radius:0.25rem;display:inline-block">https://mcp.changeflow.us</code></p>
+    <p><code style="background:rgba(0,0,0,0.3);padding:0.25rem 0.5rem;border-radius:0.25rem;display:inline-block">https://mcp.changeflow.us/mcp</code></p>
     <p style="margin-top:1rem">
       <a href="https://mcp.changeflow.us" style="background:rgba(255,255,255,0.2);padding:0.75rem 1.5rem;border-radius:0.5rem;display:inline-block">Visit MCP Server →</a>
     </p>
   </div>
 
-  <p class="version">Version ${SERVER_VERSION} • OAuth 2.0 + SSE Ready</p>
+  <p class="version">Version ${SERVER_VERSION} • OAuth 2.1 + streamable HTTP</p>
 </div>
 </body>
 </html>`;
@@ -91,46 +91,14 @@ a:hover{text-decoration:underline}
 </a>
 <h1>🔄 ChangeFlow MCP Server</h1>
 <p>ITIL 4 Change Management for AI</p>
-<p class="version"><span data-version="${SERVER_VERSION}" id="semver">${SERVER_VERSION}</span> - OAuth + SSE Ready!</p>
-<p><a href="/authorize">🔑 Authorize with OAuth</a></p>
+<p class="version"><span data-version="${SERVER_VERSION}" id="semver">${SERVER_VERSION}</span> - OAuth 2.1 + streamable HTTP</p>
+<p>Add as a custom connector in Claude: <code>https://${hostname}/mcp</code></p>
 </body>
 </html>`;
 };
 
-// Success page HTML
-const SUCCESS_HTML = `<!DOCTYPE html>
-<html>
-<head>
-<meta charset="UTF-8">
-<title>Authorization Successful</title>
-<style>body{font-family:system-ui;background:#0f172a;color:#e2e8f0;margin:0;padding:2rem;text-align:center}h1{color:#10b981}code{background:#1e293b;padding:1rem;display:block;margin:2rem;border-radius:0.5rem}</style>
-</head>
-<body>
-<h1>✅ Authorization Successful!</h1>
-<p>You can now use ChangeFlow MCP with Claude.ai</p>
-<p>Add this URL to Claude.ai Custom Connectors:</p>
-<code>https://mcp.changeflow.us/v1/sse</code>
-<p><a href="https://claude.ai/settings/connectors" style="color:#3b82f6">Open Claude.ai Settings</a></p>
-</body>
-</html>`;
-
-// Error page HTML
-const ERROR_HTML = `<!DOCTYPE html>
-<html>
-<head>
-<meta charset="UTF-8">
-<title>Authorization Failed</title>
-<style>body{font-family:system-ui;background:#0f172a;color:#e2e8f0;margin:0;padding:2rem;text-align:center}h1{color:#ef4444}</style>
-</head>
-<body>
-<h1>❌ Authorization Failed</h1>
-<p>Something went wrong during authorization.</p>
-<p><a href="/" style="color:#3b82f6">Try Again</a></p>
-</body>
-</html>`;
-
 // Server Configuration
-const SERVER_VERSION = '1.6.3';
+const SERVER_VERSION = '1.7.0';
 
 // Inline ITIL Service Class
 class ITILService {
@@ -255,6 +223,260 @@ const cabStates = new Map([
   ['CRITICAL', 'EMERGENCY_CAB']
 ]);
 
+// ---------------------------------------------------------------------------
+// OAuth 2.1 for MCP, stateless.
+//
+// Every client ID, login state, authorization code and token is a JSON payload
+// signed with HMAC-SHA256 under env.TOKEN_SIGNING_KEY; nothing is stored.
+// Rotating that key revokes everything. Removing a login from
+// ALLOWED_GITHUB_LOGINS revokes that user on their next request.
+//
+// Known limit of statelessness: an authorization code can be redeemed more
+// than once inside its 5-minute life. PKCE (required) means only the client
+// holding the code_verifier can redeem it.
+// ---------------------------------------------------------------------------
+const ACCESS_TOKEN_TTL_SECONDS = 3600;
+const REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600;
+const AUTH_CODE_TTL_SECONDS = 300;
+const LOGIN_STATE_TTL_SECONDS = 600;
+const CLIENT_ID_TTL_SECONDS = 5 * 365 * 24 * 3600;
+const MIN_SIGNING_KEY_LENGTH = 32;
+const LOGIN_NONCE_COOKIE = 'cf_login_nonce';
+const CONSENT_NONCE_COOKIE = 'cf_consent_nonce';
+const GITHUB_USER_URL = 'https://api.github.com/user';
+const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+const signingKeyCache = new Map();
+
+function nowSeconds() {
+  return Math.floor(Date.now() / 1000);
+}
+
+function base64UrlEncode(bytes) {
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function base64UrlDecode(text) {
+  const padded = text.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((text.length + 3) % 4);
+  return Uint8Array.from(atob(padded), character => character.charCodeAt(0));
+}
+
+function getSigningKey(env) {
+  const secret = env.TOKEN_SIGNING_KEY;
+  if (!secret || secret.length < MIN_SIGNING_KEY_LENGTH) return null;
+  if (!signingKeyCache.has(secret)) {
+    signingKeyCache.set(secret, crypto.subtle.importKey(
+      'raw', textEncoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']));
+  }
+  return signingKeyCache.get(secret);
+}
+
+async function signPayload(env, payload) {
+  const key = await getSigningKey(env);
+  const body = base64UrlEncode(textEncoder.encode(JSON.stringify(payload)));
+  const signature = new Uint8Array(await crypto.subtle.sign('HMAC', key, textEncoder.encode(body)));
+  return `${body}.${base64UrlEncode(signature)}`;
+}
+
+// The payload when signature, type and expiry all check out; otherwise null.
+async function verifySigned(env, signed, expectedType) {
+  if (typeof signed !== 'string') return null;
+  const parts = signed.split('.');
+  if (parts.length !== 2) return null;
+  const keyPromise = getSigningKey(env);
+  if (!keyPromise) return null;
+  try {
+    const key = await keyPromise;
+    const valid = await crypto.subtle.verify(
+      'HMAC', key, base64UrlDecode(parts[1]), textEncoder.encode(parts[0]));
+    if (!valid) return null;
+    const payload = JSON.parse(textDecoder.decode(base64UrlDecode(parts[0])));
+    if (payload.typ !== expectedType) return null;
+    if (typeof payload.exp !== 'number' || payload.exp <= nowSeconds()) return null;
+    return payload;
+  } catch (error) {
+    return null;
+  }
+}
+
+async function sha256Base64Url(text) {
+  const digest = await crypto.subtle.digest('SHA-256', textEncoder.encode(text));
+  return base64UrlEncode(new Uint8Array(digest));
+}
+
+function allowedGithubLogins(env) {
+  return (env.ALLOWED_GITHUB_LOGINS || '')
+    .split(',')
+    .map(login => login.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+function isAllowedLogin(env, login) {
+  return typeof login === 'string' && allowedGithubLogins(env).includes(login.toLowerCase());
+}
+
+function oauthConfigured(env) {
+  return Boolean(getSigningKey(env) && env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET);
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function escapeHtml(text) {
+  return String(text ?? '').replace(/[&<>"']/g, character => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  })[character]);
+}
+
+function htmlPage(title, message, status = 200) {
+  const body = `<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>${escapeHtml(title)}</title>
+<style>body{font-family:system-ui;background:#0f172a;color:#e2e8f0;max-width:600px;margin:0 auto;padding:2rem}h1{color:#3b82f6;font-size:1.4rem}code{color:#10b981}</style>
+</head><body><h1>${escapeHtml(title)}</h1><p>${message}</p></body></html>`;
+  return new Response(body, {
+    status,
+    headers: { 'Content-Type': 'text/html; charset=UTF-8', 'Cache-Control': 'no-store' }
+  });
+}
+
+function jsonResponse(payload, status, extraHeaders = {}) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...extraHeaders }
+  });
+}
+
+function oauthError(error, description, status = 400, extraHeaders = {}) {
+  return jsonResponse({ error, error_description: description }, status, extraHeaders);
+}
+
+function mcpResourceUrl(url) {
+  return `${url.origin}/mcp`;
+}
+
+function protectedResourceMetadataUrl(url) {
+  return `${url.origin}/.well-known/oauth-protected-resource/mcp`;
+}
+
+// Registered redirect URIs: https anywhere, or http on loopback only; no fragments.
+function isAcceptableRedirectUri(candidate) {
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.hash) return false;
+    if (parsed.protocol === 'https:') return true;
+    return parsed.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname);
+  } catch (error) {
+    return false;
+  }
+}
+
+function readCookie(request, cookieName) {
+  const cookieHeader = request.headers.get('cookie') || '';
+  for (const cookie of cookieHeader.split(';')) {
+    const [name, ...valueParts] = cookie.trim().split('=');
+    if (name === cookieName) return valueParts.join('=');
+  }
+  return null;
+}
+
+function redirectWithParams(target, params, cookies = []) {
+  const location = new URL(target);
+  for (const [name, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== '') location.searchParams.set(name, value);
+  }
+  const headers = new Headers({ 'Location': location.toString(), 'Cache-Control': 'no-store' });
+  for (const cookie of cookies) headers.append('Set-Cookie', cookie);
+  return new Response(null, { status: 302, headers });
+}
+
+function nonceCookie(cookieName, cookiePath, value, maxAgeSeconds) {
+  return `${cookieName}=${value}; Path=${cookiePath}; HttpOnly; Secure; SameSite=Lax; Max-Age=${maxAgeSeconds}`;
+}
+
+// The consent page names the client and where the code will go. A signed
+// consent token plus a same-site cookie means only this page's own form,
+// submitted by the user in this browser, can approve.
+function consentPage(registeredClient, redirectUri, consentToken, consentNonce) {
+  const destination = new URL(redirectUri);
+  const clientLabel = registeredClient.name ? escapeHtml(registeredClient.name) : 'An unnamed client';
+  const body = `<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Authorize ChangeFlow MCP</title>
+<style>body{font-family:system-ui;background:#0f172a;color:#e2e8f0;max-width:600px;margin:0 auto;padding:2rem}h1{color:#3b82f6;font-size:1.4rem}.box{background:#1e293b;padding:1.25rem;border-radius:0.5rem;margin:1rem 0}.host{color:#fbbf24;font-weight:bold;font-size:1.1rem}code{color:#94a3b8;word-break:break-all}button{padding:0.75rem 2rem;border:none;border-radius:0.5rem;font-size:1rem;cursor:pointer;margin-right:1rem}.approve{background:#3b82f6;color:white}.deny{background:#475569;color:#e2e8f0}</style>
+</head><body>
+<h1>Authorize access to ChangeFlow MCP</h1>
+<div class="box">
+<p><strong>${clientLabel}</strong> (name supplied by the client, not verified) wants to use ChangeFlow as you, including tools that create and override change requests.</p>
+<p>If you approve and sign in with GitHub, access will be sent to:</p>
+<p class="host">${escapeHtml(destination.host)}</p>
+<p><code>${escapeHtml(redirectUri)}</code></p>
+<p>Only approve if you started this from that app just now.</p>
+</div>
+<form method="POST" action="/authorize">
+<input type="hidden" name="consent" value="${escapeHtml(consentToken)}">
+<button type="submit" name="action" value="approve" class="approve">Approve</button>
+<button type="submit" name="action" value="deny" class="deny">Deny</button>
+</form>
+</body></html>`;
+  const headers = new Headers({
+    'Content-Type': 'text/html; charset=UTF-8',
+    'Cache-Control': 'no-store',
+    // No form-action: browsers apply it to the redirect after submit, which
+    // goes to GitHub (approve) or the client (deny), and would block both.
+    'Content-Security-Policy': "frame-ancestors 'none'",
+    'X-Frame-Options': 'DENY'
+  });
+  headers.append('Set-Cookie', nonceCookie(CONSENT_NONCE_COOKIE, '/authorize', consentNonce, LOGIN_STATE_TTL_SECONDS));
+  return new Response(body, { status: 200, headers });
+}
+
+// { token } for a valid access token whose user is still allowed; otherwise a 401 Response.
+async function authenticateRequest(request, env, url, corsHeaders) {
+  const authorization = request.headers.get('authorization') || '';
+  const bearerMatch = authorization.match(/^Bearer\s+(\S+)$/i);
+  const challengeParts = [`Bearer resource_metadata="${protectedResourceMetadataUrl(url)}"`];
+  let description = 'Authentication required';
+
+  if (bearerMatch) {
+    const token = await verifySigned(env, bearerMatch[1], 'access');
+    if (token && token.aud === mcpResourceUrl(url) && isAllowedLogin(env, token.login)) {
+      return { token };
+    }
+    description = 'The access token is invalid, expired or revoked';
+    challengeParts.push('error="invalid_token"', `error_description="${description}"`);
+  }
+
+  return {
+    response: oauthError('invalid_token', description, 401, {
+      'WWW-Authenticate': challengeParts.join(', '),
+      ...corsHeaders
+    })
+  };
+}
+
+async function issueTokens(env, url, subject) {
+  const issuedAt = nowSeconds();
+  const accessToken = await signPayload(env, {
+    typ: 'access', sub: subject.sub, login: subject.login, cid: subject.cid,
+    aud: mcpResourceUrl(url), scope: 'mcp', iat: issuedAt, exp: issuedAt + ACCESS_TOKEN_TTL_SECONDS
+  });
+  const refreshToken = await signPayload(env, {
+    typ: 'refresh', sub: subject.sub, login: subject.login, cid: subject.cid,
+    iat: issuedAt, exp: issuedAt + REFRESH_TOKEN_TTL_SECONDS
+  });
+  return jsonResponse({
+    access_token: accessToken,
+    token_type: 'Bearer',
+    expires_in: ACCESS_TOKEN_TTL_SECONDS,
+    refresh_token: refreshToken,
+    scope: 'mcp'
+  }, 200);
+}
+
 // Main request handler
 export default {
   async fetch(request, env, ctx) {
@@ -306,293 +528,215 @@ export default {
           headers: { 'Content-Type': 'application/json', ...corsHeaders }
         });
 
-      case '/authorize':
-        // OAuth Step 1: Show consent page like Atlassian
-        if (!env.GITHUB_CLIENT_ID) {
-          return new Response('OAuth not configured - GITHUB_CLIENT_ID missing', { status: 500 });
-        }
-
-        // Get OAuth params from Claude.ai
-        const responseType = url.searchParams.get('response_type');
-        const clientId = url.searchParams.get('client_id');
-        const redirectUri = url.searchParams.get('redirect_uri');
-        const state = url.searchParams.get('state');
-        const codeChallenge = url.searchParams.get('code_challenge');
-        const codeChallengeMethod = url.searchParams.get('code_challenge_method');
-        const scope = url.searchParams.get('scope');
-
-        // If OAuth params present, show consent page
-        if (responseType === 'code' && clientId && redirectUri) {
-          // Generate consent page HTML
-          const consentHTML = `<!DOCTYPE html>
-<html>
-<head>
-<meta charset="UTF-8">
-<title>Authorize ChangeFlow MCP</title>
-<style>
-body{font-family:system-ui;background:#0f172a;color:#e2e8f0;margin:0;padding:2rem;max-width:600px;margin:0 auto}
-h1{color:#3b82f6;font-size:1.5rem}
-.client-name{color:#10b981;font-weight:bold}
-.box{background:#1e293b;padding:1.5rem;border-radius:0.5rem;margin:1rem 0}
-.redirect-uri{font-family:monospace;color:#94a3b8;font-size:0.9rem;margin:0.5rem 0}
-.features{list-style:none;padding:0}
-.features li{padding:0.5rem 0;color:#cbd5e1}
-.features li:before{content:"✓ ";color:#10b981;font-weight:bold}
-.buttons{display:flex;gap:1rem;margin-top:2rem}
-button{padding:0.75rem 2rem;border:none;border-radius:0.5rem;font-size:1rem;cursor:pointer;font-weight:500}
-.approve{background:#3b82f6;color:white}
-.approve:hover{background:#2563eb}
-.cancel{background:#475569;color:#e2e8f0}
-.cancel:hover{background:#334155}
-.logo{font-size:3rem;text-align:center;margin-bottom:1rem}
-</style>
-</head>
-<body>
-<div class="logo">🔄</div>
-<h1>ChangeFlow MCP Server</h1>
-<p><span class="client-name">Claude</span> is requesting access</p>
-
-<div class="box">
-<p>This MCP Client is requesting to be authorized on ChangeFlow MCP server. If you approve, you will be redirected to GitHub to complete authentication.</p>
-
-<p><strong>Details</strong></p>
-<p>Name: <span class="client-name">Claude</span></p>
-<p class="redirect-uri">Redirect URI: ${redirectUri}</p>
-</div>
-
-<div class="box">
-<p><strong>ChangeFlow will provide access to:</strong></p>
-<ul class="features">
-<li>ITIL 4 Change Management Tools</li>
-<li>Risk Assessment & Freeze Periods</li>
-<li>CAB Approval Workflows</li>
-<li>Audit Trail & Compliance</li>
-</ul>
-</div>
-
-<form method="POST" action="/authorize">
-<input type="hidden" name="response_type" value="${responseType}">
-<input type="hidden" name="client_id" value="${clientId}">
-<input type="hidden" name="redirect_uri" value="${redirectUri}">
-<input type="hidden" name="state" value="${state}">
-<input type="hidden" name="code_challenge" value="${codeChallenge || ''}">
-<input type="hidden" name="code_challenge_method" value="${codeChallengeMethod || ''}">
-<input type="hidden" name="scope" value="${scope || ''}">
-<div class="buttons">
-<button type="submit" name="action" value="approve" class="approve">Approve</button>
-<button type="submit" name="action" value="cancel" class="cancel">Cancel</button>
-</div>
-</form>
-</body>
-</html>`;
-
-          return new Response(consentHTML, {
-            headers: { 'Content-Type': 'text/html', ...corsHeaders }
-          });
-        }
-
-        // Handle form submission (POST)
+      case '/authorize': {
+        // OAuth authorization endpoint: validate the client, ask the user to
+        // consent (GET), then on approval (POST) sign in with GitHub.
         if (request.method === 'POST') {
-          const formData = await request.formData();
-          const action = formData.get('action');
-          const redirectUri = formData.get('redirect_uri');
-          const state = formData.get('state');
-
-          if (action === 'approve') {
-            // For Claude.ai - skip GitHub OAuth entirely
-            if (redirectUri && (redirectUri.includes('claude.ai') || redirectUri.includes('claude.com'))) {
-              // Generate our own authorization code
-              const authCode = crypto.randomUUID();
-
-              // Encode auth data in the code itself (stateless)
-              const codeData = {
-                client_id: formData.get('client_id'),
-                redirect_uri: redirectUri,
-                code_challenge: formData.get('code_challenge'),
-                code_challenge_method: formData.get('code_challenge_method'),
-                scope: formData.get('scope') || 'mcp',
-                exp: Date.now() + 600000 // 10 minutes
-              };
-
-              const encodedCode = btoa(JSON.stringify(codeData));
-
-              // Redirect directly back to Claude with our code
-              const redirectUrl = `${redirectUri}?code=${encodedCode}&state=${state}`;
-
-              // Use 303 See Other for POST->GET redirect pattern
-              // This ensures browser properly follows the redirect after form POST
-              return new Response(null, {
-                status: 303,
-                headers: {
-                  'Location': redirectUrl,
-                  ...corsHeaders
-                }
-              });
-            }
-
-            // For non-Claude requests, continue with GitHub OAuth
-            const githubParams = new URLSearchParams({
-              client_id: env.GITHUB_CLIENT_ID,
-              redirect_uri: `${url.origin}/callback`,
-              scope: 'read:user',
-              state: btoa(JSON.stringify({
-                claudeRedirect: redirectUri,
-                claudeState: state,
-                codeChallenge: formData.get('code_challenge'),
-                codeChallengeMethod: formData.get('code_challenge_method'),
-                timestamp: Date.now()
-              }))
-            });
-
-            return Response.redirect(`${GITHUB_OAUTH_URL}?${githubParams}`, 302);
-          } else {
-            // User cancelled - use 303 for POST->GET redirect
-            return Response.redirect(`${redirectUri}?error=access_denied&state=${state}`, 303);
+          if (!oauthConfigured(env)) {
+            return htmlPage('OAuth not configured', 'This server is missing its OAuth configuration.', 503);
           }
-        }
+          let consentForm;
+          try {
+            consentForm = await request.formData();
+          } catch (error) {
+            return htmlPage('Invalid request', 'Start again from Claude.', 400);
+          }
+          const consent = await verifySigned(env, consentForm.get('consent'), 'consent');
+          if (!consent || readCookie(request, CONSENT_NONCE_COOKIE) !== consent.nonce) {
+            return htmlPage('Consent expired', 'This approval is invalid or has expired. Start again from Claude.', 400);
+          }
+          const clearConsentCookie = nonceCookie(CONSENT_NONCE_COOKIE, '/authorize', '', 0);
+          if (consentForm.get('action') !== 'approve') {
+            return redirectWithParams(consent.ruri, {
+              error: 'access_denied', error_description: 'The user denied access', state: consent.state
+            }, [clearConsentCookie]);
+          }
 
-        // Direct browser access - show simple redirect
-        const authParams = new URLSearchParams({
-          client_id: env.GITHUB_CLIENT_ID,
-          redirect_uri: `${url.origin}/callback`,
-          scope: 'read:user',
-          state: crypto.randomUUID()
-        });
-
-        return Response.redirect(`${GITHUB_OAUTH_URL}?${authParams}`, 302);
-
-      case '/callback':
-        // OAuth Step 2: Handle GitHub callback
-        const code = url.searchParams.get('code');
-        const callbackState = url.searchParams.get('state');
-
-        if (!code) {
-          return new Response(ERROR_HTML, {
-            status: 400,
-            headers: { 'Content-Type': 'text/html' }
+          const loginNonce = crypto.randomUUID();
+          const loginState = await signPayload(env, {
+            typ: 'login', cid: consent.cid, ruri: consent.ruri, state: consent.state,
+            cc: consent.cc, nonce: loginNonce, exp: nowSeconds() + LOGIN_STATE_TTL_SECONDS
           });
+          return redirectWithParams(GITHUB_OAUTH_URL, {
+            client_id: env.GITHUB_CLIENT_ID,
+            redirect_uri: `${url.origin}/callback`,
+            state: loginState,
+            allow_signup: 'false'
+          }, [clearConsentCookie, nonceCookie(LOGIN_NONCE_COOKIE, '/callback', loginNonce, LOGIN_STATE_TTL_SECONDS)]);
+        }
+        if (request.method !== 'GET') {
+          return new Response('Method not allowed', { status: 405, headers: { 'Allow': 'GET, POST' } });
+        }
+        if ([...url.searchParams.keys()].length === 0) {
+          return htmlPage('ChangeFlow OAuth',
+            `This is the OAuth endpoint for the ChangeFlow MCP server. Add <code>${escapeHtml(mcpResourceUrl(url))}</code> as a custom connector in Claude; it starts sign-in from here.`);
+        }
+        if (!oauthConfigured(env)) {
+          return htmlPage('OAuth not configured', 'This server is missing its OAuth configuration.', 503);
         }
 
+        const clientIdParam = url.searchParams.get('client_id');
+        const redirectUriParam = url.searchParams.get('redirect_uri');
+        const registeredClient = await verifySigned(env, clientIdParam, 'client');
+        if (!registeredClient) {
+          return htmlPage('Unknown client', 'The client_id is not one this server registered.', 400);
+        }
+        // Until the redirect URI is known to be the client's own, errors never redirect.
+        if (!redirectUriParam || !registeredClient.ruris.includes(redirectUriParam)) {
+          return htmlPage('Invalid redirect URI', 'The redirect_uri does not match the registered client.', 400);
+        }
+
+        const clientState = url.searchParams.get('state');
+        const rejectToClient = (error, description) => redirectWithParams(redirectUriParam, {
+          error, error_description: description, state: clientState
+        });
+        if (url.searchParams.get('response_type') !== 'code') {
+          return rejectToClient('unsupported_response_type', 'Only response_type=code is supported');
+        }
+        const codeChallenge = url.searchParams.get('code_challenge');
+        if (!codeChallenge || url.searchParams.get('code_challenge_method') !== 'S256') {
+          return rejectToClient('invalid_request', 'PKCE with code_challenge_method=S256 is required');
+        }
+        const requestedResource = url.searchParams.get('resource');
+        const acceptedResources = [mcpResourceUrl(url), url.origin, `${url.origin}/`];
+        if (requestedResource && !acceptedResources.includes(requestedResource)) {
+          return rejectToClient('invalid_target', 'Unknown resource');
+        }
+
+        const consentNonce = crypto.randomUUID();
+        const consentToken = await signPayload(env, {
+          typ: 'consent', cid: clientIdParam, ruri: redirectUriParam, state: clientState,
+          cc: codeChallenge, nonce: consentNonce, exp: nowSeconds() + LOGIN_STATE_TTL_SECONDS
+        });
+        return consentPage(registeredClient, redirectUriParam, consentToken, consentNonce);
+      }
+
+      case '/callback': {
+        // GitHub sends the browser back here; check who signed in, then hand the client a code.
+        if (!oauthConfigured(env)) {
+          return htmlPage('OAuth not configured', 'This server is missing its OAuth configuration.', 503);
+        }
+        const loginState = await verifySigned(env, url.searchParams.get('state'), 'login');
+        if (!loginState || readCookie(request, LOGIN_NONCE_COOKIE) !== loginState.nonce) {
+          return htmlPage('Sign-in expired', 'This sign-in link is invalid or has expired. Start again from Claude.', 400);
+        }
+        const clearNonceCookie = [nonceCookie(LOGIN_NONCE_COOKIE, '/callback', '', 0)];
+
+        const githubCode = url.searchParams.get('code');
+        if (!githubCode) {
+          return redirectWithParams(loginState.ruri, {
+            error: 'access_denied', error_description: 'GitHub sign-in was cancelled', state: loginState.state
+          }, clearNonceCookie);
+        }
+
+        let githubUser;
         try {
-          // Exchange code for token
           const tokenResponse = await fetch(GITHUB_TOKEN_URL, {
             method: 'POST',
-            headers: {
-              'Accept': 'application/json',
-              'Content-Type': 'application/json'
-            },
+            headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
             body: JSON.stringify({
               client_id: env.GITHUB_CLIENT_ID,
               client_secret: env.GITHUB_CLIENT_SECRET,
-              code: code
+              code: githubCode,
+              redirect_uri: `${url.origin}/callback`
             })
           });
+          const githubToken = await tokenResponse.json();
+          if (!githubToken.access_token) throw new Error('GitHub did not return an access token');
 
-          const tokenData = await tokenResponse.json();
-
-          if (tokenData.access_token) {
-            // Success! Set a session cookie so /v1/sse knows user is authenticated
-            const sessionId = crypto.randomUUID();
-
-            // Check if we need to redirect back to Claude.ai
-            let isClaudeCallback = false;
-            let claudeRedirectUri = null;
-            let claudeState = null;
-
-            try {
-              if (callbackState) {
-                const stateData = JSON.parse(atob(callbackState));
-                if (stateData.claudeRedirect) {
-                  isClaudeCallback = true;
-                  claudeRedirectUri = stateData.claudeRedirect;
-                  claudeState = stateData.claudeState;
-                }
-              }
-            } catch (e) {
-              // Not from Claude, regular OAuth flow
+          const userResponse = await fetch(GITHUB_USER_URL, {
+            headers: {
+              'Authorization': `Bearer ${githubToken.access_token}`,
+              'Accept': 'application/vnd.github+json',
+              'User-Agent': 'guile-changeflow'
             }
-
-            // Set session cookie
-            const cookieHeader = `mcp_session=${sessionId}; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=86400`;
-
-            // If this is Claude.ai callback, redirect with their expected params
-            if (isClaudeCallback && claudeRedirectUri) {
-              const callbackParams = new URLSearchParams({
-                code: sessionId, // Use session ID as authorization code
-                state: claudeState || ''
-              });
-
-              return new Response(null, {
-                status: 302,
-                headers: {
-                  'Location': `${claudeRedirectUri}?${callbackParams}`,
-                  'Set-Cookie': cookieHeader
-                }
-              });
-            }
-
-            // Regular success page for direct browser access
-            return new Response(SUCCESS_HTML, {
-              headers: {
-                'Content-Type': 'text/html',
-                'Set-Cookie': cookieHeader
-              }
-            });
-          } else {
-            return new Response(ERROR_HTML, {
-              status: 400,
-              headers: { 'Content-Type': 'text/html' }
-            });
-          }
-        } catch (error) {
-          return new Response(ERROR_HTML, {
-            status: 500,
-            headers: { 'Content-Type': 'text/html' }
           });
+          if (!userResponse.ok) throw new Error(`GitHub user lookup failed: ${userResponse.status}`);
+          githubUser = await userResponse.json();
+        } catch (error) {
+          return htmlPage('Sign-in failed', 'GitHub sign-in could not be completed. Start again from Claude.', 502);
         }
 
+        if (!isAllowedLogin(env, githubUser.login)) {
+          return htmlPage('Not allowed',
+            `GitHub user <code>${escapeHtml(githubUser.login)}</code> is not allowed to use this server.`, 403);
+        }
+
+        const authorizationCode = await signPayload(env, {
+          typ: 'code', cid: loginState.cid, ruri: loginState.ruri, cc: loginState.cc,
+          sub: String(githubUser.id), login: githubUser.login, exp: nowSeconds() + AUTH_CODE_TTL_SECONDS
+        });
+        return redirectWithParams(loginState.ruri, {
+          code: authorizationCode, state: loginState.state
+        }, clearNonceCookie);
+      }
+
       case '/mcp':
-        // Legacy JSON-RPC endpoint (backward compatibility)
+        // MCP streamable HTTP endpoint: JSON-RPC over POST, Bearer token required.
         if (request.method === 'GET') {
-          // MCP info endpoint
+          // No server-initiated stream; streamable HTTP clients get 405 as the spec allows.
+          if ((request.headers.get('accept') || '').includes('text/event-stream')) {
+            return new Response('Method not allowed', { status: 405, headers: { 'Allow': 'POST', ...corsHeaders } });
+          }
+          // Plain GET: public server description, no tool data
           return new Response(JSON.stringify({
             mcp_version: '1.0.0',
             server_name: 'guile-changeflow',
             server_version: SERVER_VERSION,
             description: 'ITIL 4-compliant change management system with automatic risk assessment',
+            transport: 'streamable-http',
+            authentication: 'oauth2',
+            protected_resource_metadata: protectedResourceMetadataUrl(url),
             capabilities: {
               tools: true,
               resources: false,
-              prompts: false,
-              notifications: true
-            },
-            endpoints: {
-              sse: '/v1/sse',
-              legacy: '/mcp'
+              prompts: false
             }
           }), {
             headers: { 'Content-Type': 'application/json', ...corsHeaders }
           });
         } else if (request.method === 'POST') {
+          const authentication = await authenticateRequest(request, env, url, corsHeaders);
+          if (authentication.response) return authentication.response;
+
           // Handle MCP protocol messages
           try {
             const body = await request.json();
+
+            if (!isPlainObject(body)) {
+              return new Response(JSON.stringify({
+                jsonrpc: '2.0', id: null,
+                error: { code: -32600, message: 'Request must be a single JSON-RPC object; batches are not supported' }
+              }), { status: 400, headers: { 'Content-Type': 'application/json', ...corsHeaders } });
+            }
             const method = body.method;
 
+            // Notifications and responses carry no id and get no JSON-RPC reply
+            if (body.id === undefined || body.id === null) {
+              return new Response(null, { status: 202, headers: corsHeaders });
+            }
+
+            if (method === 'ping') {
+              return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: {} }), {
+                headers: { 'Content-Type': 'application/json', ...corsHeaders }
+              });
+            }
+
             if (method === 'initialize') {
-              // MCP initialize handshake
+              // MCP initialize handshake: answer with the client's version if supported
+              const requestedVersion = body.params?.protocolVersion;
+              const negotiatedVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)
+                ? requestedVersion
+                : SUPPORTED_PROTOCOL_VERSIONS[0];
               return new Response(JSON.stringify({
                 jsonrpc: '2.0',
                 id: body.id,
                 result: {
-                  protocolVersion: '2024-11-05',
+                  protocolVersion: negotiatedVersion,
                   capabilities: {
                     tools: {
                       listChanged: false
-                    },
-                    resources: {},
-                    prompts: {},
-                    logging: {}
+                    }
                   },
                   serverInfo: {
                     name: 'guile-changeflow',
@@ -832,11 +976,11 @@ button{padding:0.75rem 2rem;border:none;border-radius:0.5rem;font-size:1rem;curs
               });
             }
 
-            // Default MCP response
+            // Anything else is not implemented
             return new Response(JSON.stringify({
               jsonrpc: '2.0',
               id: body.id,
-              result: {}
+              error: { code: -32601, message: `Method not found: ${method}` }
             }), {
               headers: { 'Content-Type': 'application/json', ...corsHeaders }
             });
@@ -855,53 +999,16 @@ button{padding:0.75rem 2rem;border:none;border-radius:0.5rem;font-size:1rem;curs
             });
           }
         }
-        break;
+        return new Response('Method not allowed', {
+          status: 405, headers: { 'Allow': 'GET, POST', ...corsHeaders }
+        });
 
       case '/v1/sse':
-        // SSE endpoint for Claude.ai integration
-        const authHeader = request.headers.get('authorization');
-        let isAuthenticated = false;
-
-        // Check Bearer token
-        if (authHeader?.startsWith('Bearer ')) {
-          const token = authHeader.substring(7);
-
-          try {
-            // Try to decode as our token format
-            const tokenData = JSON.parse(atob(token));
-
-            // Validate expiration
-            if (!tokenData.exp || Date.now() < tokenData.exp) {
-              isAuthenticated = true;
-            }
-          } catch (e) {
-            // Token might be a simple UUID from fallback, accept it for now
-            if (token.match(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i)) {
-              isAuthenticated = true;
-            }
-          }
-        }
-
-        // Check session cookie as fallback
-        if (!isAuthenticated) {
-          const cookies = request.headers.get('cookie') || '';
-          isAuthenticated = cookies.includes('mcp_session=');
-        }
-
-        // If no auth, return 401 with WWW-Authenticate header
-        if (!isAuthenticated) {
-          return new Response(JSON.stringify({
-            error: 'invalid_token',
-            error_description: 'Authentication required'
-          }), {
-            status: 401,
-            headers: {
-              'Content-Type': 'application/json',
-              'WWW-Authenticate': 'Bearer realm="OAuth", error="invalid_token"',
-              ...corsHeaders
-            }
-          });
-        }
+        // Legacy endpoint, kept gated so old URLs get 401 rather than 404. It
+        // never spoke MCP over SSE correctly, and OAuth tokens are issued for
+        // /mcp only: connectors saved with /v1/sse must be re-added as /mcp.
+        const sseAuthentication = await authenticateRequest(request, env, url, corsHeaders);
+        if (sseAuthentication.response) return sseAuthentication.response;
 
         // For authenticated GET requests, return SSE stream
         if (request.method === 'GET') {
@@ -1209,10 +1316,12 @@ button{padding:0.75rem 2rem;border:none;border-radius:0.5rem;font-size:1rem;curs
             });
           }
         }
-        break;
+        return new Response('Method not allowed', {
+          status: 405, headers: { 'Allow': 'GET, POST', ...corsHeaders }
+        });
 
       case '/.well-known/oauth-authorization-server':
-        // OAuth discovery endpoint for Claude.ai
+        // RFC 8414 authorization server metadata
         return new Response(JSON.stringify({
           issuer: url.origin,
           authorization_endpoint: `${url.origin}/authorize`,
@@ -1221,10 +1330,9 @@ button{padding:0.75rem 2rem;border:none;border-radius:0.5rem;font-size:1rem;curs
           response_types_supported: ['code'],
           response_modes_supported: ['query'],
           grant_types_supported: ['authorization_code', 'refresh_token'],
-          token_endpoint_auth_methods_supported: ['client_secret_basic', 'client_secret_post', 'none'],
-          revocation_endpoint: `${url.origin}/token`,
-          code_challenge_methods_supported: ['plain', 'S256'],
-          scopes_supported: ['mcp', 'claudeai'],
+          token_endpoint_auth_methods_supported: ['none'],
+          code_challenge_methods_supported: ['S256'],
+          scopes_supported: ['mcp'],
           service_documentation: 'https://github.com/dsp-dr/guile-changeflow'
         }), {
           headers: {
@@ -1234,21 +1342,15 @@ button{padding:0.75rem 2rem;border:none;border-radius:0.5rem;font-size:1rem;curs
         });
 
       case '/.well-known/oauth-protected-resource':
-        // OAuth protected resource metadata (for MCP service discovery)
+      case '/.well-known/oauth-protected-resource/mcp':
+        // RFC 9728 protected resource metadata for the MCP endpoint
         return new Response(JSON.stringify({
-          resource: url.origin,
-          scopes_supported: ['mcp', 'claudeai'],
+          resource: mcpResourceUrl(url),
           authorization_servers: [url.origin],
           bearer_methods_supported: ['header'],
-          resource_documentation: 'https://github.com/dsp-dr/guile-changeflow',
-          resource_signing_alg_values_supported: ['none'],
-          interfaces: {
-            mcp: {
-              endpoint: `${url.origin}/v1/sse`,
-              protocol: 'sse',
-              version: '2024-11-05'
-            }
-          }
+          scopes_supported: ['mcp'],
+          resource_name: 'Guile ChangeFlow',
+          resource_documentation: 'https://github.com/dsp-dr/guile-changeflow'
         }), {
           headers: {
             'Content-Type': 'application/json',
@@ -1267,146 +1369,115 @@ button{padding:0.75rem 2rem;border:none;border-radius:0.5rem;font-size:1rem;curs
           }
         });
 
-      case '/register':
-        // OAuth client registration endpoint
-        // For now, auto-approve all registrations
+      case '/register': {
+        // RFC 7591 dynamic client registration. The client_id is the signed
+        // registration itself, so nothing is stored. Public clients only.
         if (request.method !== 'POST') {
-          return new Response('Method not allowed', { status: 405 });
+          return new Response('Method not allowed', { status: 405, headers: { 'Allow': 'POST' } });
+        }
+        if (!getSigningKey(env)) {
+          return oauthError('temporarily_unavailable', 'OAuth is not configured', 503, corsHeaders);
         }
 
-        const registrationClientId = crypto.randomUUID();
-        const registrationClientSecret = crypto.randomUUID();
+        let registration;
+        try {
+          registration = await request.json();
+        } catch (error) {
+          return oauthError('invalid_client_metadata', 'Body must be JSON', 400, corsHeaders);
+        }
+        if (!isPlainObject(registration)) {
+          return oauthError('invalid_client_metadata', 'Body must be a JSON object', 400, corsHeaders);
+        }
+        const redirectUris = registration.redirect_uris;
+        if (!Array.isArray(redirectUris) || redirectUris.length === 0 || redirectUris.length > 10 ||
+            !redirectUris.every(isAcceptableRedirectUri)) {
+          return oauthError('invalid_redirect_uri',
+            'redirect_uris must list 1-10 https URIs (http only on loopback)', 400, corsHeaders);
+        }
 
-        return new Response(JSON.stringify({
-          client_id: registrationClientId,
-          client_secret: registrationClientSecret,
-          client_id_issued_at: Math.floor(Date.now() / 1000),
-          grant_types: ['authorization_code', 'refresh_token'],
-          response_types: ['code'],
-          token_endpoint_auth_method: 'client_secret_basic'
-        }), {
-          status: 201,
-          headers: {
-            'Content-Type': 'application/json',
-            ...corsHeaders
-          }
+        const clientName = typeof registration.client_name === 'string'
+          ? registration.client_name.slice(0, 100)
+          : undefined;
+        const issuedAt = nowSeconds();
+        const registeredClientId = await signPayload(env, {
+          typ: 'client', ruris: redirectUris, name: clientName,
+          iat: issuedAt, exp: issuedAt + CLIENT_ID_TTL_SECONDS
         });
 
-      case '/token':
-        // OAuth token endpoint
+        return jsonResponse({
+          client_id: registeredClientId,
+          client_id_issued_at: issuedAt,
+          client_name: clientName,
+          redirect_uris: redirectUris,
+          grant_types: ['authorization_code', 'refresh_token'],
+          response_types: ['code'],
+          token_endpoint_auth_method: 'none'
+        }, 201, corsHeaders);
+      }
+
+      case '/token': {
+        // OAuth token endpoint: authorization_code (PKCE S256 required) and refresh_token
         if (request.method !== 'POST') {
-          return new Response('Method not allowed', { status: 405 });
+          return new Response('Method not allowed', { status: 405, headers: { 'Allow': 'POST' } });
+        }
+        if (!getSigningKey(env)) {
+          return oauthError('temporarily_unavailable', 'OAuth is not configured', 503, corsHeaders);
         }
 
+        let tokenRequest;
         try {
-          // Parse form data (OAuth uses application/x-www-form-urlencoded)
           const contentType = request.headers.get('content-type') || '';
-          let body;
-
-          if (contentType.includes('application/x-www-form-urlencoded')) {
-            const formData = await request.formData();
-            body = Object.fromEntries(formData.entries());
-          } else {
-            // Fallback to JSON for backward compatibility
-            body = await request.json();
-          }
-
-          const grantType = body.grant_type;
-          const code = body.code;
-          const codeVerifier = body.code_verifier;
-
-          // Handle authorization_code grant
-          if (grantType === 'authorization_code' && code) {
-            // Try to decode as our Claude auth code first
-            try {
-              const codeData = JSON.parse(atob(code));
-
-              // Validate expiration
-              if (codeData.exp && Date.now() > codeData.exp) {
-                throw new Error('Code expired');
-              }
-
-              // Validate PKCE if present
-              if (codeData.code_challenge_method === 'S256' && codeVerifier) {
-                const encoder = new TextEncoder();
-                const data = encoder.encode(codeVerifier);
-                const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-                const hashArray = new Uint8Array(hashBuffer);
-
-                // Base64URL encode
-                const computed = btoa(String.fromCharCode(...hashArray))
-                  .replace(/=/g, '')
-                  .replace(/\+/g, '-')
-                  .replace(/\//g, '_');
-
-                if (computed !== codeData.code_challenge) {
-                  return new Response(JSON.stringify({
-                    error: 'invalid_grant',
-                    error_description: 'PKCE validation failed'
-                  }), {
-                    status: 400,
-                    headers: { 'Content-Type': 'application/json', ...corsHeaders }
-                  });
-                }
-              }
-
-              // Generate access token with embedded data
-              const tokenData = {
-                client_id: codeData.client_id,
-                scope: codeData.scope || 'mcp',
-                exp: Date.now() + 3600000 // 1 hour
-              };
-
-              const accessToken = btoa(JSON.stringify(tokenData));
-
-              return new Response(JSON.stringify({
-                access_token: accessToken,
-                token_type: 'Bearer',
-                expires_in: 3600,
-                scope: tokenData.scope
-              }), {
-                headers: {
-                  'Content-Type': 'application/json',
-                  ...corsHeaders
-                }
-              });
-            } catch (decodeError) {
-              // Not our encoded code - reject it
-              return new Response(JSON.stringify({
-                error: 'invalid_grant',
-                error_description: 'Invalid or expired authorization code'
-              }), {
-                status: 400,
-                headers: {
-                  'Content-Type': 'application/json',
-                  ...corsHeaders
-                }
-              });
-            }
-          }
-
-          return new Response(JSON.stringify({
-            error: 'invalid_grant',
-            error_description: 'Invalid grant type or code'
-          }), {
-            status: 400,
-            headers: {
-              'Content-Type': 'application/json',
-              ...corsHeaders
-            }
-          });
+          tokenRequest = contentType.includes('application/x-www-form-urlencoded')
+            ? Object.fromEntries((await request.formData()).entries())
+            : await request.json();
         } catch (error) {
-          return new Response(JSON.stringify({
-            error: 'invalid_request',
-            error_description: 'Invalid request format'
-          }), {
-            status: 400,
-            headers: {
-              'Content-Type': 'application/json',
-              ...corsHeaders
-            }
-          });
+          return oauthError('invalid_request', 'Invalid request format', 400, corsHeaders);
         }
+        if (!isPlainObject(tokenRequest)) {
+          return oauthError('invalid_request', 'Body must be a form or JSON object', 400, corsHeaders);
+        }
+
+        if (tokenRequest.grant_type === 'authorization_code') {
+          const authorizationCode = await verifySigned(env, tokenRequest.code, 'code');
+          if (!authorizationCode) {
+            return oauthError('invalid_grant', 'Invalid or expired authorization code', 400, corsHeaders);
+          }
+          if (tokenRequest.client_id !== authorizationCode.cid) {
+            return oauthError('invalid_grant', 'client_id is missing or the code was issued to another client', 400, corsHeaders);
+          }
+          if (tokenRequest.redirect_uri !== authorizationCode.ruri) {
+            return oauthError('invalid_grant', 'redirect_uri is missing or does not match', 400, corsHeaders);
+          }
+          if (typeof tokenRequest.code_verifier !== 'string' ||
+              await sha256Base64Url(tokenRequest.code_verifier) !== authorizationCode.cc) {
+            return oauthError('invalid_grant', 'PKCE verification failed', 400, corsHeaders);
+          }
+          if (!isAllowedLogin(env, authorizationCode.login)) {
+            return oauthError('invalid_grant', 'User is no longer allowed', 400, corsHeaders);
+          }
+          const tokenResponse = await issueTokens(env, url, authorizationCode);
+          for (const [name, value] of Object.entries(corsHeaders)) tokenResponse.headers.set(name, value);
+          return tokenResponse;
+        }
+
+        if (tokenRequest.grant_type === 'refresh_token') {
+          const refreshToken = await verifySigned(env, tokenRequest.refresh_token, 'refresh');
+          if (!refreshToken) {
+            return oauthError('invalid_grant', 'Invalid or expired refresh token', 400, corsHeaders);
+          }
+          if (tokenRequest.client_id !== refreshToken.cid) {
+            return oauthError('invalid_grant', 'client_id is missing or the refresh token was issued to another client', 400, corsHeaders);
+          }
+          if (!isAllowedLogin(env, refreshToken.login)) {
+            return oauthError('invalid_grant', 'User is no longer allowed', 400, corsHeaders);
+          }
+          const tokenResponse = await issueTokens(env, url, refreshToken);
+          for (const [name, value] of Object.entries(corsHeaders)) tokenResponse.headers.set(name, value);
+          return tokenResponse;
+        }
+
+        return oauthError('unsupported_grant_type', 'Use authorization_code or refresh_token', 400, corsHeaders);
+      }
 
       case '/favicon.ico':
         // Return inline favicon (ChangeFlow logo from generated image)
